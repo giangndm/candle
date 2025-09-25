@@ -231,6 +231,15 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
     }
 }
 
+pub fn build_model_tensors(model: &onnx::ModelProto) -> Result<HashMap<String, Tensor>> {
+    let mut values = HashMap::new();
+    for t in model.graph.as_ref().unwrap().initializer.iter() {
+        let tensor = get_tensor(t, t.name.as_str())?;
+        values.insert(t.name.to_string(), tensor);
+    }
+    Ok(values)
+}
+
 // This function provides a direct evaluation of the proto.
 // Longer-term, we should first convert the proto to an intermediate representation of the compute
 // graph so as to make multiple evaluations more efficient.
@@ -238,23 +247,21 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
 // anymore.
 pub fn simple_eval(
     model: &onnx::ModelProto,
+    tensors: &HashMap<String, Tensor>,
     mut inputs: HashMap<String, Value>,
 ) -> Result<HashMap<String, Value>> {
     let graph = match &model.graph {
         None => bail!("no graph defined in proto"),
         Some(graph) => graph,
     };
-    simple_eval_(graph, &mut inputs)
+    simple_eval_(graph, tensors, &mut inputs)
 }
 
 fn simple_eval_(
     graph: &onnx::GraphProto,
+    tensors: &HashMap<String, Tensor>,
     values: &mut HashMap<String, Value>,
 ) -> Result<HashMap<String, Value>> {
-    for t in graph.initializer.iter() {
-        let tensor = get_tensor(t, t.name.as_str())?;
-        values.insert(t.name.to_string(), tensor);
-    }
     for input in graph.input.iter() {
         let input_type = match &input.r#type {
             Some(input_type) => input_type,
@@ -321,9 +328,12 @@ fn simple_eval_(
     }
     // The nodes are topologically sorted so we can just process them in order.
     for node in graph.node.iter() {
-        let get = |input_name: &str| match values.get(input_name) {
+        let get = |input_name: &str| match tensors.get(input_name) {
             Some(value) => Ok(value),
-            None => bail!("cannot find {input_name} for op '{}'", node.name),
+            None => match values.get(input_name) {
+                Some(value) => Ok(value),
+                None => bail!("cannot find {input_name} for op '{}'", node.name),
+            },
         };
         let get_opt = |i: usize| {
             node.input
@@ -1108,7 +1118,7 @@ fn simple_eval_(
                         node.output.len()
                     );
                 }
-                let branch_out = simple_eval_(sub_graph, values)?;
+                let branch_out = simple_eval_(sub_graph, tensors, values)?;
                 for (i, out) in node.output.iter().enumerate() {
                     values.insert(
                         out.clone(),
